@@ -27,6 +27,13 @@ import { dsaApi } from '@/lib/api'
 import RichText from '@/components/ui/RichText'
 import { ScientificCalculator } from '@/app/rapid-quiz/components/Calculator'
 import type { PublicQuizResult } from '@/lib/types'
+import SubjectPicker from '@/components/dashboard/SubjectPicker'
+import {
+  readChoice,
+  subjectOptions,
+  withSubjects,
+  type SubjectChoice,
+} from '@/lib/subjectChoice'
 import QuizLeaderboard, {
   type LeaderboardRow,
 } from '@/components/dashboard/QuizLeaderboard'
@@ -161,12 +168,15 @@ export default function PublicQuizPage() {
   const link = String(params?.link ?? '')
 
   const [step, setStep] = useState<
-    'loading' | 'details' | 'quiz' | 'result' | 'unavailable'
+    'loading' | 'details' | 'subjects' | 'quiz' | 'result' | 'unavailable'
   >('loading')
   const [errorMsg, setErrorMsg] = useState('')
   const [title, setTitle] = useState('Quiz')
   const [questions, setQuestions] = useState<RunQuestion[]>([])
   const [minutes, setMinutes] = useState(0)
+  // Set when the taker picks their own subjects; `fullQuiz` is what they pick from.
+  const [choice, setChoice] = useState<SubjectChoice | null>(null)
+  const [fullQuiz, setFullQuiz] = useState<Record<string, unknown> | null>(null)
 
   const [name, setName] = useState('')
   const [email, setEmail] = useState('')
@@ -236,6 +246,7 @@ export default function PublicQuizPage() {
           unknown
         >
         if (cancelled) return
+        setChoice(readChoice(full))
         if (full.locked === true) {
           setTitle(String(full.title || 'Quiz'))
           setLocked(true)
@@ -280,6 +291,7 @@ export default function PublicQuizPage() {
           return
         }
         setTitle(mapped.title)
+        setFullQuiz(full)
         setQuestions(mapped.questions)
         setMinutes(mapped.minutes)
         // Already taken on this device? Show the stored result, no retake.
@@ -429,6 +441,7 @@ export default function PublicQuizPage() {
       return
     }
     let mins = minutes
+    let full = fullQuiz
     if (locked) {
       if (!accessCode.trim()) {
         setErrorMsg('Please enter the access code you were given.')
@@ -436,7 +449,7 @@ export default function PublicQuizPage() {
       }
       setUnlocking(true)
       try {
-        const full = (await dsaApi.quizzes.unlockPublic(link, {
+        full = (await dsaApi.quizzes.unlockPublic(link, {
           code: accessCode.trim(),
           email: email.trim().toLowerCase(),
           name: name.trim(),
@@ -460,6 +473,26 @@ export default function PublicQuizPage() {
       }
     }
     setErrorMsg('')
+    const pick = full ? readChoice(full) : null
+    if (pick) {
+      setChoice(pick)
+      setFullQuiz(full)
+      setStep('subjects')
+      return
+    }
+    begin(mins)
+  }
+
+  // The taker chose their subjects: only those are timed, shown and sent in.
+  const startWith = (names: string[]) => {
+    if (!fullQuiz) return
+    const mapped = mapQuiz(withSubjects(fullQuiz, names))
+    setQuestions(mapped.questions)
+    setMinutes(mapped.minutes)
+    begin(mapped.minutes)
+  }
+
+  const begin = (mins: number) => {
     const secs = mins * 60
     totalTime.current = secs
     setRemaining(secs)
@@ -502,8 +535,11 @@ export default function PublicQuizPage() {
       .filter((b) => b && typeof b === 'object')
       .map((b) => [String(b.questionId), b] as const),
   )
+  // On a return visit every subject is loaded; keep the ones this taker sat.
+  const satQuestions =
+    choice && breakdown.length ? questions.filter((q) => byId.has(q.questionId)) : questions
   const subjMap = new Map<string, { earned: number; total: number }>()
-  questions.forEach((q) => {
+  satQuestions.forEach((q) => {
     const subj = q.subject || 'General'
     const row = subjMap.get(subj) ?? { earned: 0, total: 0 }
     row.total += q.marks || 1
@@ -566,7 +602,7 @@ export default function PublicQuizPage() {
         string,
         { earned: number; total: number; correct: number; count: number }
       >()
-      questions.forEach((q) => {
+      satQuestions.forEach((q) => {
         const subj = q.subject || 'General'
         const row = m.get(subj) ?? { earned: 0, total: 0, correct: 0, count: 0 }
         row.total += q.marks || 1
@@ -587,7 +623,7 @@ export default function PublicQuizPage() {
         percentage: v.total ? (v.earned / v.total) * 100 : 0,
       }))
     })(),
-    questions: questions.map((q) => {
+    questions: satQuestions.map((q) => {
       const b = byId.get(q.questionId)
       const sel = b && b.selectedOption != null ? Number(b.selectedOption) : -1
       return {
@@ -698,9 +734,15 @@ ${rows ? `<table border="1" cellpadding="8" cellspacing="0" style="border-collap
               {title}
             </h1>
             <p className='text-[12px] font-bold text-slate-400 mt-1'>
-              {locked ? lockedCount : questions.length} question
-              {(locked ? lockedCount : questions.length) === 1 ? '' : 's'}
-              {minutes > 0 ? ` · ${minutes} min` : ''}
+              {choice ? (
+                `You choose ${choice.count} subjects before you start`
+              ) : (
+                <>
+                  {locked ? lockedCount : questions.length} question
+                  {(locked ? lockedCount : questions.length) === 1 ? '' : 's'}
+                  {minutes > 0 ? ` · ${minutes} min` : ''}
+                </>
+              )}
             </p>
 
             <div className='mt-6 space-y-3'>
@@ -767,10 +809,28 @@ ${rows ? `<table border="1" cellpadding="8" cellspacing="0" style="border-collap
                 disabled={unlocking}
                 className='w-full flex items-center justify-center gap-2 h-12 bg-[#002EFF] text-white rounded-xl font-black text-[12px] uppercase tracking-wide hover:bg-blue-700 active:scale-[0.98] transition-all disabled:opacity-60'
               >
-                {unlocking ? 'Checking your code…' : locked ? 'Unlock and start' : 'Start quiz'}{' '}
+                {unlocking
+                  ? 'Checking your code…'
+                  : choice
+                    ? 'Choose subjects'
+                    : locked
+                      ? 'Unlock and start'
+                      : 'Start quiz'}{' '}
                 <ArrowRight size={15} />
               </button>
             </div>
+          </div>
+        )}
+
+        {step === 'subjects' && fullQuiz && choice && (
+          <div className='mt-10 bg-white rounded-3xl shadow-sm p-6 sm:p-8'>
+            <h1 className='mb-2 text-2xl font-black text-slate-900 tracking-tight'>{title}</h1>
+            <SubjectPicker
+              options={subjectOptions(fullQuiz)}
+              choice={choice}
+              onStart={startWith}
+              onCancel={() => setStep('details')}
+            />
           </div>
         )}
 
@@ -1151,8 +1211,9 @@ ${rows ? `<table border="1" cellpadding="8" cellspacing="0" style="border-collap
                 me={{
                   score: pct,
                   bestScore: pct,
-                  questionsAttempted: Object.keys(answers).length,
-                  questionsTotal: questions.length,
+                  // From the result, so it also holds on a return visit.
+                  questionsAttempted: breakdown.filter((b) => Number(b.selectedOption ?? -1) >= 0).length,
+                  questionsTotal: breakdown.length || questions.length,
                 }}
               />
             )}

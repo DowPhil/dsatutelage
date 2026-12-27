@@ -4,6 +4,12 @@
 // one or more subject blocks, each with its own time limit and its chosen
 // questions. See docs/quiz-feature.md.
 
+import SubjectChoiceSettings, {
+  NO_SUBJECT_CHOICE,
+  subjectChoiceError,
+  subjectChoicePayload,
+  type SubjectChoiceValue,
+} from './SubjectChoiceSettings'
 import CodeLockSettings, { parseCodes, type CodeLockUse, type CodeLockValue } from './CodeLockSettings'
 import {
   useCallback,
@@ -47,6 +53,7 @@ import QuizCorrections, {
 import { dsaApi } from '@/lib/api'
 import { canCreateQuiz, canDeleteQuiz } from '@/lib/quizPermissions'
 import { JAMB_SUBJECTS } from '../constants/quiz'
+import { subjectOptions as readSubjectOptions } from '@/lib/subjectChoice'
 import {
   EXAM_TRACKS,
   DEPARTMENT_LABELS,
@@ -169,6 +176,10 @@ export default function QuizBuilder() {
   // Code lock: questions stay hidden until the taker enters a code.
   const [codeLockValue, setCodeLockValue] = useState<CodeLockValue>({ enabled: false, mode: 'shared', codes: '' })
   const [codeLockUses, setCodeLockUses] = useState<CodeLockUse[]>([])
+  // Subject choice: students sit some of the test's subjects, not all.
+  const [subjectChoice, setSubjectChoice] = useState<SubjectChoiceValue>(NO_SUBJECT_CHOICE)
+  // An edited quiz's subjects (its questions are not loaded into `blocks`).
+  const [savedSubjects, setSavedSubjects] = useState<string[]>([])
   const [showCorrections, setShowCorrections] = useState(true)
   // Portal quizzes only: locked to paid-plan students when true.
   const [paid, setPaid] = useState(false)
@@ -319,6 +330,9 @@ export default function QuizBuilder() {
   const patchBlock = (i: number, patch: Partial<SubjectBlock>) =>
     setBlocks((b) => b.map((blk, idx) => (idx === i ? { ...blk, ...patch } : blk)))
 
+  const testSubjects = editingId
+    ? savedSubjects
+    : [...new Set(blocks.filter((b) => b.picked.length).map((b) => b.name))]
   const totalQuestions = blocks.reduce((n, b) => n + b.picked.length, 0)
   const totalMinutes = blocks.reduce((n, b) => n + (Number(b.timeLimit) || 0), 0)
 
@@ -357,6 +371,7 @@ export default function QuizBuilder() {
     }
     if (key === 'questions' && totalQuestions === 0)
       return 'Add at least one question.'
+    if (key === 'settings') return subjectChoiceError(subjectChoice, testSubjects)
     return null
   }
 
@@ -399,6 +414,8 @@ export default function QuizBuilder() {
       return setError(
         'Pick a department (Science, Art or Commercial) for this programme.',
       )
+    const choiceProblem = subjectChoiceError(subjectChoice, testSubjects)
+    if (choiceProblem) return setError(choiceProblem)
     setPublishing(true)
     setPublicLink(null)
     setCopied(false)
@@ -426,6 +443,7 @@ export default function QuizBuilder() {
         mode: accessMode === 'free' ? 'shared' : codeLockValue.mode,
         codes: parseCodes(codeLockValue.codes),
       },
+      subjectChoice: subjectChoicePayload(subjectChoice, testSubjects),
       track: effectiveTrack === 'all' ? 'all' : effectiveTrack,
       department: dept,
       audience: audienceLabel(
@@ -508,6 +526,8 @@ export default function QuizBuilder() {
       setShowCorrections(true)
       setCodeLockValue({ enabled: false, mode: 'shared', codes: '' })
       setCodeLockUses([])
+      setSubjectChoice(NO_SUBJECT_CHOICE)
+      setSavedSubjects([])
       setPaid(false)
       setBlocks([])
       setEditingId(null)
@@ -567,6 +587,13 @@ export default function QuizBuilder() {
       codes: Array.isArray(cl.codes) ? cl.codes.join('\n') : '',
     })
     setCodeLockUses(Array.isArray(cl.uses) ? cl.uses : [])
+    const sc = (q.subjectChoice ?? {}) as { enabled?: boolean; count?: number; compulsory?: string[] }
+    setSubjectChoice({
+      enabled: sc.enabled === true,
+      count: String(sc.count ?? 4),
+      compulsory: Array.isArray(sc.compulsory) ? sc.compulsory : [],
+    })
+    setSavedSubjects(readSubjectOptions(q).map((s) => s.name))
     setPaid(q.paid === true)
     setBlocks([])
     // Show the existing shareable link when re-editing a free quiz.
@@ -668,6 +695,7 @@ export default function QuizBuilder() {
               onClick={() => {
                 // Either way the next visit starts at step one.
                 setEditingId(null)
+                setSubjectChoice(NO_SUBJECT_CHOICE)
                 setError(null)
                 setStep(0)
                 setShowBuilder((open) => !open)
@@ -1022,6 +1050,14 @@ export default function QuizBuilder() {
         )}
 
         {current === 'settings' && (
+          <SubjectChoiceSettings
+            value={subjectChoice}
+            onChange={setSubjectChoice}
+            subjects={testSubjects}
+          />
+        )}
+
+        {current === 'settings' && (
           <CodeLockSettings
             value={codeLockValue}
             onChange={setCodeLockValue}
@@ -1159,6 +1195,14 @@ export default function QuizBuilder() {
                 </span>
                 <span className='text-slate-300'>·</span>
                 <span>Leaderboard {showLeaderboard ? 'on' : 'off'}</span>
+                {subjectChoice.enabled && (
+                  <>
+                    <span className='text-slate-300'>·</span>
+                    <span>
+                      Each student sits {subjectChoice.count} of {testSubjects.length} subjects
+                    </span>
+                  </>
+                )}
               </p>
             </div>
           </div>

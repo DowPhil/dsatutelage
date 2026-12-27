@@ -30,6 +30,8 @@ import RichText from '@/components/ui/RichText'
 import QuizCorrections, {
   type CorrectionsData,
 } from '@/components/dashboard/QuizCorrections'
+import SubjectPicker from '@/components/dashboard/SubjectPicker'
+import { readChoice, subjectOptions, withSubjects } from '@/lib/subjectChoice'
 import QuizLeaderboard, {
   type LeaderboardRow,
 } from '@/components/dashboard/QuizLeaderboard'
@@ -142,6 +144,12 @@ export default function QuizRunner() {
     qid: string
     title: string
     resolve: (quiz: Record<string, unknown> | null) => void
+  } | null>(null)
+
+  // A quiz whose subjects the student chooses, waiting for that choice.
+  const [subjectPrompt, setSubjectPrompt] = useState<{
+    quiz: Record<string, unknown>
+    resolve: (names: string[] | null) => void
   } | null>(null)
 
   // Active attempt
@@ -484,6 +492,16 @@ export default function QuizRunner() {
         setCodePrompt(null)
         if (!unlocked) return
         full = unlocked
+      }
+      // Chosen before the sitting starts, so backing out uses no attempt.
+      if (readChoice(full)) {
+        const whole = full
+        const names = await new Promise<string[] | null>((resolve) =>
+          setSubjectPrompt({ quiz: whole, resolve }),
+        )
+        setSubjectPrompt(null)
+        if (!names) return
+        full = withSubjects(whole, names)
       }
       const subjects = Array.isArray(full.subjects) ? full.subjects : []
       const flat: RunQuestion[] = []
@@ -1219,6 +1237,26 @@ export default function QuizRunner() {
 
   return (
     <div className='max-w-2xl mx-auto space-y-4'>
+      {subjectPrompt && (
+        <div
+          className='fixed inset-0 z-50 overflow-y-auto bg-slate-900/50 p-4'
+          role='dialog'
+          aria-modal='true'
+          aria-label='Choose your subjects'
+        >
+          <div className='mx-auto my-4 w-full max-w-md rounded-3xl bg-white p-6 shadow-2xl dark:bg-zinc-900'>
+            <h3 className='mb-2 text-lg font-black text-slate-900 dark:text-white'>
+              {str(subjectPrompt.quiz.title)}
+            </h3>
+            <SubjectPicker
+              options={subjectOptions(subjectPrompt.quiz)}
+              choice={readChoice(subjectPrompt.quiz)!}
+              onStart={(names) => subjectPrompt.resolve(names)}
+              onCancel={() => subjectPrompt.resolve(null)}
+            />
+          </div>
+        </div>
+      )}
       {codePrompt && (
         <AccessCodeDialog
           title={codePrompt.title}
@@ -1293,6 +1331,7 @@ export default function QuizRunner() {
             (n: number, s: Record<string, unknown>) => n + (Number(s.timeLimit) || 0),
             0,
           )
+          const choice = readChoice(q)
           const qid = str(q.id ?? q._id)
           const maxAttempts = Number(q.maxAttempts) || 0
           const used = attemptsByQuiz[qid] || 0
@@ -1325,10 +1364,16 @@ export default function QuizRunner() {
                   )}
                 </p>
                 <p className='text-[10px] font-bold text-slate-400 break-words'>
-                  {qCount} question{qCount === 1 ? '' : 's'}
-                  {mins > 0 && ` · ${mins} min`}
-                  {' · '}
-                  {str(q.totalMarks) || 0} marks
+                  {choice ? (
+                    `Choose ${choice.count} of ${subjects.length} subjects`
+                  ) : (
+                    <>
+                      {qCount} question{qCount === 1 ? '' : 's'}
+                      {mins > 0 && ` · ${mins} min`}
+                      {' · '}
+                      {str(q.totalMarks) || 0} marks
+                    </>
+                  )}
                   {maxAttempts > 0 && ` · ${used}/${maxAttempts} attempt${maxAttempts === 1 ? '' : 's'}`}
                 </p>
                 {codeLocked && lockInfo?.myCode && !lockInfo.unlocked && (
