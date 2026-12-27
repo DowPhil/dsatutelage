@@ -10,11 +10,13 @@ import SubjectChoiceSettings, {
   subjectChoicePayload,
   type SubjectChoiceValue,
 } from './SubjectChoiceSettings'
+import QuizQuestionList from './QuizQuestionList'
 import CodeLockSettings, { parseCodes, type CodeLockUse, type CodeLockValue } from './CodeLockSettings'
 import {
   useCallback,
   useEffect,
   useMemo,
+  useRef,
   useState,
   type ComponentType,
 } from 'react'
@@ -79,8 +81,17 @@ function adminToken(): string | undefined {
 const LETTERS = ['A', 'B', 'C', 'D', 'E'] as const
 const str = (v: unknown) => (v == null ? '' : String(v))
 
+// Quiz questions can hold more options than the bank's five.
+const OPTION_LETTERS = 'ABCDEFGHIJ'
+
 interface BankQ {
   id: string
+  /** Its wording when loaded: a quiz holds a copy, so this is how a question
+   *  already in the quiz is recognised in the bank. */
+  key: string
+  /** A question already saved in the quiz being edited, as the server sent it. */
+  saved?: Record<string, unknown>
+  edited?: boolean
   body: string
   topic?: string
   options: string[]
@@ -95,6 +106,7 @@ interface SubjectBlock {
   name: string
   timeLimit: number
   picked: BankQ[]
+  savedId?: string
 }
 
 function normalizeQ(raw: Record<string, unknown>): BankQ {
@@ -102,12 +114,16 @@ function normalizeQ(raw: Record<string, unknown>): BankQ {
   const options = Array.isArray(raw.options)
     ? (raw.options as string[])
     : LETTERS.map((l) => labeled[l]).filter(Boolean)
+  const body = str(raw.body ?? raw.questionText)
   return {
     id: str(raw.id ?? raw._id),
-    body: str(raw.body ?? raw.questionText),
+    key: [body, ...options, str(raw.imageUrl)]
+      .map((t) => str(t).trim().toLowerCase().replace(/\s+/g, ' '))
+      .join('|'),
+    body,
     topic: raw.topic ? str(raw.topic) : undefined,
     options,
-    correctOption: str(raw.correctOption || LETTERS[Number(raw.correctAnswer) || 0]),
+    correctOption: str(raw.correctOption || OPTION_LETTERS[Number(raw.correctAnswer) || 0]),
     imageUrl: raw.imageUrl ? str(raw.imageUrl) : undefined,
     mark: typeof raw.mark === 'number' ? raw.mark : Number(raw.marks) || 1,
     batchName: raw.batchName ? str(raw.batchName) : undefined,
@@ -131,6 +147,32 @@ function toEmbed(q: BankQ) {
     explanation: q.explanation,
   }
 }
+
+/** A question as the server stores it. One already in the quiz keeps its id, so
+ *  students' earlier answers stay attached to it; untouched ones go back as is. */
+function toStored(q: BankQ): Record<string, unknown> {
+  if (!q.saved) return toEmbed(q)
+  if (!q.edited) return q.saved
+  return {
+    ...q.saved,
+    questionText: q.body,
+    options: q.options,
+    correctAnswer: OPTION_LETTERS.indexOf(q.correctOption),
+    marks: q.mark,
+    explanation: q.explanation ?? '',
+    imageUrl: q.imageUrl ?? null,
+  }
+}
+
+const toSubjects = (blocks: SubjectBlock[]) =>
+  blocks
+    .filter((b) => b.picked.length)
+    .map((b) => ({
+      ...(b.savedId ? { _id: b.savedId } : {}),
+      name: b.name,
+      timeLimit: Number(b.timeLimit) || 0,
+      questions: b.picked.map(toStored),
+    }))
 
 export default function QuizBuilder() {
   const token = adminToken()
@@ -178,7 +220,12 @@ export default function QuizBuilder() {
   const [codeLockUses, setCodeLockUses] = useState<CodeLockUse[]>([])
   // Subject choice: students sit some of the test's subjects, not all.
   const [subjectChoice, setSubjectChoice] = useState<SubjectChoiceValue>(NO_SUBJECT_CHOICE)
-  // An edited quiz's subjects (its questions are not loaded into `blocks`).
+  // An edited quiz's questions are fetched fresh, not taken from the list,
+  // which may be out of date. Only 'ready' ones can be changed and saved.
+  const [questionsState, setQuestionsState] = useState<'loading' | 'ready' | 'error'>('ready')
+  const loadedFor = useRef<string | null>(null)
+  const originalSubjects = useRef('')
+  // Its subject names, used until (or unless) the questions arrive.
   const [savedSubjects, setSavedSubjects] = useState<string[]>([])
   const [showCorrections, setShowCorrections] = useState(true)
   // Portal quizzes only: locked to paid-plan students when true.
@@ -330,18 +377,23 @@ export default function QuizBuilder() {
   const patchBlock = (i: number, patch: Partial<SubjectBlock>) =>
     setBlocks((b) => b.map((blk, idx) => (idx === i ? { ...blk, ...patch } : blk)))
 
-  const testSubjects = editingId
+  const testSubjects = editingId && questionsState !== 'ready'
     ? savedSubjects
     : [...new Set(blocks.filter((b) => b.picked.length).map((b) => b.name))]
+  const questionsReady = !editingId || questionsState === 'ready'
+  const questionsChanged = () =>
+    !!editingId &&
+    questionsReady &&
+    JSON.stringify(toSubjects(blocks)) !== originalSubjects.current
   const totalQuestions = blocks.reduce((n, b) => n + b.picked.length, 0)
   const totalMinutes = blocks.reduce((n, b) => n + (Number(b.timeLimit) || 0), 0)
 
-  // Editing only changes details, so that run skips the Questions step.
-  const steps = (
-    editingId
-      ? (['basics', 'settings', 'review'] as const)
-      : (['basics', 'questions', 'settings', 'review'] as const)
-  ).slice() as ('basics' | 'questions' | 'settings' | 'review')[]
+  const steps: ('basics' | 'questions' | 'settings' | 'review')[] = [
+    'basics',
+    'questions',
+    'settings',
+    'review',
+  ]
   const stepLabels: Record<(typeof steps)[number], string> = {
     basics: 'Basic info',
     questions: 'Questions',
@@ -369,7 +421,7 @@ export default function QuizBuilder() {
       )
         return 'Pick a department (Science, Art or Commercial) for this programme.'
     }
-    if (key === 'questions' && totalQuestions === 0)
+    if (key === 'questions' && questionsReady && totalQuestions === 0)
       return 'Add at least one question.'
     if (key === 'settings') return subjectChoiceError(subjectChoice, testSubjects)
     return null
@@ -393,8 +445,7 @@ export default function QuizBuilder() {
   const publish = async (asDraft = false) => {
     setError(null)
     if (title.trim().length < 3) return setError('Enter a quiz title.')
-    // When editing, we update details only — questions aren't re-picked here.
-    if (!editingId && totalQuestions === 0)
+    if (questionsReady && totalQuestions === 0)
       return setError('Add at least one question.')
     if (
       accessMode === 'portal' &&
@@ -463,8 +514,13 @@ export default function QuizBuilder() {
     }
     try {
       if (editingId) {
-        // Update details only — omitting `subjects` keeps the questions intact.
-        const updated = (await dsaApi.quizzes.update(editingId, details, token)) as
+        // `subjects` goes only when it changed: sending it re-marks everyone who
+        // has submitted, and leaving it out keeps the questions intact.
+        const updated = (await dsaApi.quizzes.update(
+          editingId,
+          questionsChanged() ? { ...details, subjects: toSubjects(blocks) } : details,
+          token,
+        )) as
           | { link?: string; publicLink?: string; data?: { publicLink?: string; link?: string } }
           | undefined
         if (isFree) {
@@ -487,13 +543,7 @@ export default function QuizBuilder() {
             // is published from the list view.
             isActive: !asDraft,
             type: 'general',
-            subjects: blocks
-              .filter((b) => b.picked.length)
-              .map((b) => ({
-                name: b.name,
-                timeLimit: Number(b.timeLimit) || 0,
-                questions: b.picked.map(toEmbed),
-              })),
+            subjects: toSubjects(blocks),
           } as Record<string, unknown>,
           token,
         )) as
@@ -530,6 +580,7 @@ export default function QuizBuilder() {
       setSavedSubjects([])
       setPaid(false)
       setBlocks([])
+      loadedFor.current = null // a load still on its way must not refill it
       setEditingId(null)
       setStep(0)
       // A free quiz (created or edited) keeps the builder open so the shareable
@@ -552,7 +603,30 @@ export default function QuizBuilder() {
     }
   }
 
-  // Open the builder pre-filled to edit a quiz's details.
+  const loadQuestions = async (id: string) => {
+    loadedFor.current = id
+    setQuestionsState('loading')
+    try {
+      const full = (await dsaApi.quizzes.get(id, token)) as Record<string, unknown>
+      if (loadedFor.current !== id) return // another quiz was opened meanwhile
+      const subjects = (Array.isArray(full.subjects) ? full.subjects : []) as Record<string, unknown>[]
+      const loaded: SubjectBlock[] = subjects.map((s) => ({
+        savedId: s._id ? str(s._id) : undefined,
+        name: str(s.name || 'General'),
+        timeLimit: Number(s.timeLimit) || 0,
+        picked: (Array.isArray(s.questions) ? (s.questions as Record<string, unknown>[]) : []).map(
+          (raw) => ({ ...normalizeQ(raw), saved: raw }),
+        ),
+      }))
+      originalSubjects.current = JSON.stringify(toSubjects(loaded))
+      setBlocks(loaded)
+      setQuestionsState('ready')
+    } catch {
+      if (loadedFor.current === id) setQuestionsState('error')
+    }
+  }
+
+  // Open the builder pre-filled to edit a quiz.
   const startEdit = (q: Record<string, unknown>) => {
     const id = str(q.id ?? q._id)
     setEditingId(id)
@@ -596,6 +670,7 @@ export default function QuizBuilder() {
     setSavedSubjects(readSubjectOptions(q).map((s) => s.name))
     setPaid(q.paid === true)
     setBlocks([])
+    void loadQuestions(id)
     // Show the existing shareable link when re-editing a free quiz.
     const existingSlug = str(q.publicLink ?? q.link ?? '')
     setPublicLink(
@@ -683,7 +758,7 @@ export default function QuizBuilder() {
               </h1>
               <p className='text-[11px] font-semibold text-blue-100/90 mt-2'>
                 {editingId
-                  ? 'Edit quiz details'
+                  ? 'Edit quiz'
                   : showBuilder
                     ? 'Build a quiz from the tutor question bank'
                     : 'Create and manage student assessments'}
@@ -694,6 +769,9 @@ export default function QuizBuilder() {
             <button
               onClick={() => {
                 // Either way the next visit starts at step one.
+                // An edited quiz's questions must not end up in a new one.
+                if (editingId) setBlocks([])
+                loadedFor.current = null
                 setEditingId(null)
                 setSubjectChoice(NO_SUBJECT_CHOICE)
                 setError(null)
@@ -1070,16 +1148,35 @@ export default function QuizBuilder() {
           />
         )}
 
-        {current === 'settings' && editingId && (
-          <p className='text-[10px] font-bold text-slate-400 rounded-xl bg-slate-50 px-3 py-2.5'>
-            Editing this quiz&apos;s details (title, audience, access, attempts,
-            result settings). The questions stay as they are — to change questions,
-            create a new quiz.
+        {current === 'questions' && editingId && questionsState === 'loading' && (
+          <p className='flex items-center justify-center gap-2 py-8 text-[12px] font-bold text-slate-500'>
+            <Loader2 size={16} className='animate-spin text-[#002EFF]' /> Loading the questions…
           </p>
         )}
+        {current === 'questions' && editingId && questionsState === 'error' && (
+          <div className='rounded-xl bg-rose-50 p-3 text-[12px] font-bold text-rose-700'>
+            The questions could not be loaded. You can still change the other settings; the
+            questions will stay as they are.
+            <button
+              type='button'
+              onClick={() => void loadQuestions(editingId)}
+              className='mt-2 block h-9 rounded-lg bg-white px-3 font-black text-[#002EFF]'
+            >
+              Try again
+            </button>
+          </div>
+        )}
 
-        {current === 'questions' && (
+        {current === 'questions' && questionsReady && (
           <>
+            {editingId && (
+              <p className='rounded-xl bg-amber-50 px-3 py-2.5 text-[11px] font-bold text-amber-800'>
+                If students are taking this quiz right now, wait until they finish before
+                changing the questions. Those who already submitted are re-marked when you
+                save; questions you add do not count against them. Changes here do not
+                affect the question bank.
+              </p>
+            )}
             {blocks.length === 0 && (
               <p className='text-[10px] font-bold text-slate-400 rounded-xl bg-slate-50 px-3 py-2.5'>
                 Add a subject, then pick its questions from the tutor question
@@ -1088,11 +1185,21 @@ export default function QuizBuilder() {
             )}
             {blocks.map((b, i) => (
               <SubjectBlockEditor
-                key={i}
+                // With the name: removing a subject must not leave the next one
+                // showing the removed subject's bank.
+                key={`${i}-${b.name}`}
                 block={b}
                 token={token}
                 subjectOptions={subjectOptions}
-                onChange={(patch) => patchBlock(i, patch)}
+                onChange={(patch) => {
+                  if (patch.name === undefined || !b.picked.length) return patchBlock(i, patch)
+                  askConfirm({
+                    title: `Change ${b.name} to ${patch.name}?`,
+                    body: `Its ${b.picked.length} question${b.picked.length === 1 ? '' : 's'} will be taken out of this quiz.`,
+                    confirmLabel: 'Change subject',
+                    onConfirm: () => patchBlock(i, patch),
+                  })
+                }}
                 onRemove={() => removeBlock(i)}
               />
             ))}
@@ -1141,11 +1248,11 @@ export default function QuizBuilder() {
                   },
                   {
                     label: 'Questions',
-                    value: editingId ? 'Unchanged' : String(totalQuestions),
+                    value: questionsReady ? String(totalQuestions) : 'Unchanged',
                   },
                   {
                     label: 'Duration',
-                    value: editingId
+                    value: !questionsReady
                       ? 'Unchanged'
                       : totalMinutes > 0
                         ? `${totalMinutes} min`
@@ -1169,7 +1276,7 @@ export default function QuizBuilder() {
                   </div>
                 ))}
               </div>
-              {!editingId && blocks.some((b) => b.picked.length) && (
+              {blocks.some((b) => b.picked.length) && (
                 <div className='flex flex-wrap gap-1.5'>
                   {blocks
                     .filter((b) => b.picked.length)
@@ -1211,8 +1318,8 @@ export default function QuizBuilder() {
         {/* Step navigation */}
         <div className='flex items-center justify-between gap-3 pt-1'>
           <span className='text-[11px] font-black text-slate-400 flex items-center gap-1 min-w-0'>
-            {editingId ? (
-              'Editing details'
+            {!questionsReady ? (
+              'Editing quiz'
             ) : (
               <>
                 {totalQuestions} question{totalQuestions === 1 ? '' : 's'} ·{' '}
@@ -2977,7 +3084,8 @@ function SubjectBlockEditor({
     [token],
   )
 
-  const pickedIds = new Set(block.picked.map((q) => q.id))
+  const [showPicked, setShowPicked] = useState(false)
+  const pickedKeys = new Set(block.picked.map((q) => q.key))
   // Distinct import batches in the loaded bank, for the filter dropdown.
   const batches = [
     ...new Set(bank.map((q) => q.batchName).filter(Boolean) as string[]),
@@ -2986,21 +3094,21 @@ function SubjectBlockEditor({
     ? bank.filter((q) => q.batchName === batchFilter)
     : bank
   const toggle = (q: BankQ) => {
-    if (pickedIds.has(q.id))
-      onChange({ picked: block.picked.filter((x) => x.id !== q.id) })
+    if (pickedKeys.has(q.key))
+      onChange({ picked: block.picked.filter((x) => x.key !== q.key) })
     else onChange({ picked: [...block.picked, q] })
   }
   // Select all / clear across the currently shown questions (honours the batch
   // filter). When every shown question is already picked, the button clears them.
   const allShownPicked =
-    shown.length > 0 && shown.every((q) => pickedIds.has(q.id))
+    shown.length > 0 && shown.every((q) => pickedKeys.has(q.key))
   const toggleAllShown = () => {
     if (allShownPicked) {
-      const shownIds = new Set(shown.map((q) => q.id))
-      onChange({ picked: block.picked.filter((x) => !shownIds.has(x.id)) })
+      const shownKeys = new Set(shown.map((q) => q.key))
+      onChange({ picked: block.picked.filter((x) => !shownKeys.has(x.key)) })
     } else {
-      const have = new Set(block.picked.map((x) => x.id))
-      const additions = shown.filter((q) => !have.has(q.id))
+      const have = new Set(pickedKeys)
+      const additions = shown.filter((q) => !have.has(q.key) && have.add(q.key))
       onChange({ picked: [...block.picked, ...additions] })
     }
   }
@@ -3015,7 +3123,7 @@ function SubjectBlockEditor({
             setBank([])
             setOpen(false)
           }}
-          className='h-9 px-2 rounded-lg bg-slate-50 outline-none text-[12px] font-black flex-1'
+          className='h-9 px-2 rounded-lg bg-slate-50 outline-none text-[12px] font-black flex-1 min-w-0'
         >
           {/* Include the block's current subject even if it's not in the list */}
           {(subjectOptions.includes(block.name)
@@ -3047,10 +3155,19 @@ function SubjectBlockEditor({
         </button>
       </div>
 
-      <div className='flex items-center justify-between'>
+      <div className='flex flex-wrap items-center justify-between gap-x-3 [&>*]:whitespace-nowrap'>
         <span className='text-[10px] font-black text-slate-500'>
           {block.picked.length} question{block.picked.length === 1 ? '' : 's'} picked
         </span>
+        {block.picked.length > 0 && (
+          <button
+            onClick={() => setShowPicked((s) => !s)}
+            aria-expanded={showPicked}
+            className='py-1.5 text-[10px] font-black uppercase text-[#002EFF] hover:underline'
+          >
+            {showPicked ? 'Hide questions' : 'View / edit'}
+          </button>
+        )}
         <button
           onClick={() => {
             const next = !open
@@ -3062,6 +3179,17 @@ function SubjectBlockEditor({
           <ListPlus size={12} /> {open ? 'Hide bank' : 'Pick from bank'}
         </button>
       </div>
+
+      {showPicked && block.picked.length > 0 && (
+        <QuizQuestionList
+          questions={block.picked}
+          onChange={(next) =>
+            onChange({
+              picked: next.map((q) => (block.picked.includes(q) ? q : { ...q, edited: true })),
+            })
+          }
+        />
+      )}
 
       {open && (
         <div className='rounded-xl bg-slate-50 p-2 space-y-2'>
@@ -3084,7 +3212,7 @@ function SubjectBlockEditor({
           {!loading && shown.length > 0 && (
             <div className='flex items-center justify-between px-1'>
               <span className='text-[10px] font-black text-slate-500'>
-                {shown.filter((q) => pickedIds.has(q.id)).length}/{shown.length}{' '}
+                {shown.filter((q) => pickedKeys.has(q.key)).length}/{shown.length}{' '}
                 selected
               </span>
               <button
@@ -3111,12 +3239,12 @@ function SubjectBlockEditor({
                 <label
                   key={q.id}
                   className={`flex items-start gap-2 p-2 rounded-lg cursor-pointer ${
-                    pickedIds.has(q.id) ? 'bg-white shadow-sm' : 'hover:bg-white/60'
+                    pickedKeys.has(q.key) ? 'bg-white shadow-sm' : 'hover:bg-white/60'
                   }`}
                 >
                   <input
                     type='checkbox'
-                    checked={pickedIds.has(q.id)}
+                    checked={pickedKeys.has(q.key)}
                     onChange={() => toggle(q)}
                     className='mt-0.5 accent-[#002EFF]'
                   />

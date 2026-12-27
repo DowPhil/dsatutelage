@@ -535,9 +535,10 @@ export default function PublicQuizPage() {
       .filter((b) => b && typeof b === 'object')
       .map((b) => [String(b.questionId), b] as const),
   )
-  // On a return visit every subject is loaded; keep the ones this taker sat.
+  // On a return visit the whole quiz is loaded, with subjects this taker did
+  // not choose and questions added since; keep what they were asked.
   const satQuestions =
-    choice && breakdown.length ? questions.filter((q) => byId.has(q.questionId)) : questions
+    breakdown.length ? questions.filter((q) => byId.has(q.questionId)) : questions
   const subjMap = new Map<string, { earned: number; total: number }>()
   satQuestions.forEach((q) => {
     const subj = q.subject || 'General'
